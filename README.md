@@ -1,8 +1,8 @@
-# Nolce — Etsy listing workspace
+# Nolce — product listing workspace
 
-Nolce is a local-first MVP for preparing Etsy listings in batches. Import a CSV, map its columns, review and validate listings, then use a simulated upload queue or copy listing details into Etsy manually.
+Nolce is a local-first product catalog preparation tool. Import a CSV, map its columns, review destination-specific validation, then export Shopify/WooCommerce CSVs or copy Etsy listing details manually.
 
-> **Demo only:** Etsy OAuth and real Etsy publishing are not implemented. Keep `ETSY_MOCK_MODE=true`; mock uploads never create Etsy listings.
+> **Etsy API status:** Direct Etsy OAuth and live listing creation are not implemented. The Etsy API destination is a Coming Soon preview; the optional mock queue only simulates requests and never creates Etsy listings. Shopify and WooCommerce exports are CSV files for their native importers, not live connections.
 
 ## Run locally
 
@@ -31,14 +31,28 @@ Requirements: Node.js and npm.
 
 4. Open [http://localhost:3000](http://localhost:3000) and choose **Open your workspace**.
 
+To show the development-only simulated upload queue locally, set
+`NEXT_PUBLIC_ETSY_MOCK_UI=true` in `.env.local` as well as keeping
+`ETSY_MOCK_MODE=true`. Both settings are required. Leave the mock UI flag off
+for a public deployment unless you explicitly want to expose the simulator.
+
 ## Try the workflow
 
-- Choose **Load 10 demo products** to stage example listings, including one deterministic failure (`FAIL-TEST-10`).
+- Choose **Load 10 demo products** to stage example listings, including one deterministic mock failure (`FAIL-TEST-10`).
 - Or choose **Sample CSV** to download a template with the supported columns. CSV descriptions can include commas, quotes, and line breaks.
-- Follow the guided steps to review and validate the batch.
-- In the automated mock queue, start the queue; `FAIL-TEST-10` always fails. Use **Retry failed only** to test recovery and export the results.
-- In **Free fast-copy assist**, copy listing fields one at a time and mark each listing when done.
+- Choose a destination before review: Etsy Fast-Copy, Shopify CSV, WooCommerce CSV, or the Etsy API preview.
+- Follow the guided steps to map columns and review destination-specific warnings and errors.
+- For Etsy Fast-Copy, copy fields one at a time, track remaining/listed rows, and add locally matched images manually in Etsy.
+- For Shopify or WooCommerce, keep the default unpublished/draft setting, download the CSV, and import it through the platform's native importer. Verify current platform requirements before import.
+- With both mock flags enabled, the development-only mock queue shows beneath the Etsy API preview. `FAIL-TEST-10` always fails; use **Retry failed only** to test recovery and export its results.
 - Product rows and selected images are kept in the browser's IndexedDB. Column mappings and reusable snippets use localStorage. **Clear session** removes locally staged products and images.
+
+## Privacy, terms, and support settings
+
+- The public pages are available at `/privacy` and `/terms`. They describe current behavior; the starter terms are not legal advice and should be reviewed for your jurisdiction before commercial use.
+- Set `NEXT_PUBLIC_SUPPORT_EMAIL` to a monitored support inbox before launch. The fallback `support@your-domain.com` is a placeholder and must be replaced.
+- `NEXT_PUBLIC_ETSY_API_ENABLED=false` keeps the Etsy API preview marked Coming Soon. Setting it to `true` only turns on a preview label; it does **not** enable real API uploads.
+- `NEXT_PUBLIC_ETSY_MOCK_UI=false` hides the development mock queue. To show it, both this flag and server-side `ETSY_MOCK_MODE=true` must be enabled.
 
 ## Public GitHub repository
 
@@ -68,6 +82,9 @@ Authenticate with GitHub's normal sign-in flow; never put a password, access tok
 3. Add these site environment variables in Netlify:
    - `ETSY_MOCK_MODE` = `true`
    - `SESSION_SECRET` = a newly generated random value (use the PowerShell command above; do not reuse a public or committed value).
+   - `NEXT_PUBLIC_ETSY_API_ENABLED` = `false`
+   - `NEXT_PUBLIC_ETSY_MOCK_UI` = `false` (set `true` only if you want a public simulator)
+   - `NEXT_PUBLIC_SUPPORT_EMAIL` = your monitored support address
 4. Trigger the deploy and test the published site. Local products and images remain in each visitor's browser and do not sync between users or devices.
 
 Netlify plan availability and usage limits can change; check its current pricing and quotas before relying on a $0 deployment.
@@ -80,8 +97,10 @@ Netlify plan availability and usage limits can change; check its current pricing
 - `src/lib/etsy/config.ts` contains configurable listing validation and pacing defaults that must be verified against Etsy's current documentation.
 - `src/lib/etsy/client.ts` simulates mock uploads. Live API requests are intentionally not implemented.
 - The Etsy OAuth start and callback routes are placeholders. Do not set `ETSY_MOCK_MODE=false` until OAuth and live listing creation have been implemented and verified.
+- `src/lib/destinations/` contains destination metadata, validation, slug handling, and RFC-4180 CSV exporters. Its provisional marketplace constraints have TODOs to verify against current official documentation.
+- Privacy and Terms are starter templates; review the policy date, support address, and legal text before launch.
 
-Before building live Etsy support, verify Etsy's current OAuth URLs, scopes, PKCE/state requirements, API endpoints, authentication, required listing fields, limits, token refresh behavior, and hosting constraints in the Etsy Developer Portal.
+Before enabling direct Etsy support, confirm commercial-access eligibility and verify Etsy's current OAuth URLs, scopes, PKCE/state requirements, API endpoints, authentication, required listing fields, limits, token refresh behavior, and hosting constraints in the Etsy Developer Portal. Verify current Shopify/WooCommerce CSV headers, status values, variation fields, tag constraints, and file-size limits before relying on production imports.
 
 ## Checks
 

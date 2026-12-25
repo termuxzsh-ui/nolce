@@ -8,8 +8,6 @@ import {
   CheckCircle2,
   ChevronDown,
   CircleHelp,
-  Clipboard,
-  Copy,
   Download,
   FileImage,
   FileSpreadsheet,
@@ -38,6 +36,7 @@ import {
 } from "react";
 import Link from "next/link";
 import BrandLockup from "../components/brand-lockup";
+import DestinationActionPanel from "./destination-action-panel";
 import { parseCsv, stringifyCsv } from "@/lib/csv";
 import { ETSY_LISTING_CONFIG } from "@/lib/etsy/config";
 import {
@@ -48,8 +47,18 @@ import {
   type StagedProduct,
   type UploadResponse,
   UploadResponseSchema,
-  validateListing,
 } from "@/lib/etsy/types";
+import {
+  DESTINATIONS,
+  DESTINATION_RULES,
+} from "@/lib/destinations/config";
+import { createShopifyHandle } from "@/lib/destinations/format";
+import { validateRowForDestination } from "@/lib/destinations/validate";
+import type {
+  DestinationId,
+  RowValidationResult,
+} from "@/lib/destinations/types";
+import { featureFlags } from "@/lib/site-config";
 import {
   clearLocalSession,
   loadImageFiles,
@@ -68,15 +77,22 @@ type Preset = {
   descriptionFooter: string;
 };
 
-type StatusFilter = "all" | "ready" | "errors";
-type QueueTab = "automated" | "fast-copy";
+type StatusFilter = "all" | "ready" | "warnings" | "errors";
 type QueueProgress = { completed: number; total: number };
 
 const MAPPING_KEY = "batchery:last-column-mapping";
 const PRESETS_KEY = "batchery:presets";
+const DESTINATION_KEY = "nolce:destination";
+const DESTINATION_ORDER: readonly DestinationId[] = [
+  "etsy_fast_copy",
+  "shopify_csv",
+  "woocommerce_csv",
+  "etsy_api",
+];
 
 const COLUMN_ALIASES: Record<CsvField, string[]> = {
   sku: ["sku", "stockkeepingunit", "productid", "itemnumber"],
+  handle: ["handle", "urlhandle", "slug", "producthandle"],
   title: ["title", "name", "listingtitle"],
   description: ["description", "details", "listingdescription"],
   price: ["price", "amount", "unitprice"],
@@ -87,6 +103,7 @@ const COLUMN_ALIASES: Record<CsvField, string[]> = {
   shippingProfile: ["shippingprofile", "shipping", "shippingtemplate"],
   imageUrls: ["imageurls", "images", "imageurl", "photourls"],
   listingType: ["listingtype", "type", "format"],
+  parentSku: ["parentsku", "parent", "parentproductsku"],
   targetState: ["targetstate", "state", "status"],
 };
 
@@ -268,9 +285,9 @@ const DEMO_PRODUCTS: Omit<StagedProduct, "id">[] = [
 ];
 
 const SAMPLE_CSV = [
-  "sku,title,description,price,quantity,tags,materials,category,shipping_profile,image_urls,listing_type,target_state",
-  'MUG-01,"Speckled morning ceramic mug","Hand-thrown stoneware mug, made for slow mornings.",32,8,"ceramic mug,handmade pottery,morning ritual","stoneware,food-safe glaze",Drinkware,Ceramics,"MUG-01_1.jpg;MUG-01_2.jpg",physical,draft',
-  'VASE-03,"Wildflower bud vase","A petite vase for a single garden stem.",28,12,"bud vase,flower vase,minimal home decor","porcelain,clear glaze",Home & Living,Ceramics,,physical,draft',
+  "sku,handle,title,description,price,quantity,tags,materials,category,shipping_profile,image_urls,listing_type,parent_sku,target_state",
+  'MUG-01,speckled-morning-ceramic-mug,"Speckled morning ceramic mug","Hand-thrown stoneware mug, made for slow mornings.",32,8,"ceramic mug,handmade pottery,morning ritual","stoneware,food-safe glaze",Drinkware,Ceramics,"MUG-01_1.jpg;MUG-01_2.jpg",physical,,draft',
+  'VASE-03,wildflower-bud-vase,"Wildflower bud vase","A petite vase for a single garden stem.",28,12,"bud vase,flower vase,minimal home decor","porcelain,clear glaze",Home & Living,Ceramics,,physical,,draft',
 ].join("\r\n");
 
 function normalizeHeader(value: string): string {
@@ -290,6 +307,10 @@ function autoMapColumns(headers: string[]): Record<CsvField, string> {
     if (match) mapping[field] = match;
   }
   return mapping;
+}
+
+function isDestinationId(value: string): value is DestinationId {
+  return Object.keys(DESTINATIONS).includes(value);
 }
 
 function createId(): string {
@@ -326,6 +347,8 @@ function mapCsvRow(
 
   const listing: ListingInput = {
     sku: value("sku"),
+    handle: value("handle"),
+    parentSku: value("parentSku"),
     title: value("title"),
     description: value("description"),
     price: parseNumber(value("price")),
@@ -342,21 +365,6 @@ function mapCsvRow(
   return { id: createId(), listing, fastCopyListed: false };
 }
 
-function formatPrice(price: number): string {
-  return Number.isFinite(price) ? price.toFixed(2) : "";
-}
-
-function StatusBadge({ product }: { product: StagedProduct }) {
-  const validation = validateListing(product.listing);
-  if (validation.status === "error") {
-    return <span className="status-badge status-error"><AlertCircle size={13} /> Error</span>;
-  }
-  if (validation.status === "warning") {
-    return <span className="status-badge status-warning"><CircleHelp size={13} /> Warning</span>;
-  }
-  return <span className="status-badge status-ready"><CheckCircle2 size={13} /> Ready</span>;
-}
-
 export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   const [products, setProducts] = useState<StagedProduct[]>([]);
   const [images, setImages] = useState<File[]>([]);
@@ -370,7 +378,8 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   const [presetShipping, setPresetShipping] = useState("");
   const [presetFooter, setPresetFooter] = useState("");
   const [activeStep, setActiveStep] = useState(1);
-  const [queueTab, setQueueTab] = useState<QueueTab>("automated");
+  const [activeDestination, setActiveDestination] =
+    useState<DestinationId>("etsy_fast_copy");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [query, setQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -379,12 +388,14 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   const [priceAdjustment, setPriceAdjustment] = useState("");
   const [priceMode, setPriceMode] = useState<"flat" | "percent">("flat");
   const [shippingProfile, setShippingProfile] = useState("");
+  const [bulkCategory, setBulkCategory] = useState("");
+  const [bulkTargetState, setBulkTargetState] = useState<"draft" | "active">("draft");
+  const [bulkActiveConfirmed, setBulkActiveConfirmed] = useState(false);
   const [toast, setToast] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
   const [isDragging, setIsDragging] = useState(false);
   const [hydrated, setHydrated] = useState(false);
   const [storageReady, setStorageReady] = useState(false);
-  const [activeCopyIndex, setActiveCopyIndex] = useState(0);
   const [activeConfirmed, setActiveConfirmed] = useState(false);
   const [queueRunning, setQueueRunning] = useState(false);
   const [queuePaused, setQueuePaused] = useState(false);
@@ -396,25 +407,58 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   const csvPicker = useRef<HTMLInputElement>(null);
   const imagePicker = useRef<HTMLInputElement>(null);
 
+  const matchedImagesById = useMemo(
+    () =>
+      products.reduce<Record<string, string[]>>((matches, product) => {
+        matches[product.id] = images
+          .filter((file) =>
+            file.name
+              .toLowerCase()
+              .startsWith(product.listing.sku.toLowerCase()),
+          )
+          .map((file) => file.name);
+        return matches;
+      }, {}),
+    [images, products],
+  );
+  const rowValidations = useMemo(
+    () =>
+      products.reduce<Record<string, RowValidationResult>>(
+        (results, product) => {
+          results[product.id] = validateRowForDestination(
+            product.listing,
+            activeDestination,
+            matchedImagesById[product.id] ?? [],
+          );
+          return results;
+        },
+        {},
+      ),
+    [activeDestination, matchedImagesById, products],
+  );
   const readyProducts = useMemo(
-    () => products.filter((product) => validateListing(product.listing).status !== "error"),
-    [products],
+    () =>
+      products.filter(
+        (product) => rowValidations[product.id]?.status !== "error",
+      ),
+    [products, rowValidations],
   );
   const visibleProducts = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return products.filter((product) => {
-      const validation = validateListing(product.listing);
+      const validation = rowValidations[product.id];
       const matchesStatus =
         statusFilter === "all" ||
-        (statusFilter === "ready" && validation.status !== "error") ||
-        (statusFilter === "errors" && validation.status === "error");
+        (statusFilter === "ready" && validation?.status === "ready") ||
+        (statusFilter === "warnings" && validation?.status === "warning") ||
+        (statusFilter === "errors" && validation?.status === "error");
       const matchesQuery =
         !needle ||
         product.listing.title.toLowerCase().includes(needle) ||
         product.listing.sku.toLowerCase().includes(needle);
       return matchesStatus && matchesQuery;
     });
-  }, [products, query, statusFilter]);
+  }, [products, query, rowValidations, statusFilter]);
   const failedProducts = useMemo(
     () =>
       products.filter(
@@ -430,8 +474,16 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   const activeListings = products.filter(
     (product) => product.listing.targetState === "active",
   ).length;
-  const safeCopyIndex = Math.min(activeCopyIndex, Math.max(0, readyProducts.length - 1));
-  const copyProduct = readyProducts[safeCopyIndex];
+  const errorCount = products.filter(
+    (product) => rowValidations[product.id]?.status === "error",
+  ).length;
+  const warningCount = products.filter(
+    (product) => rowValidations[product.id]?.status === "warning",
+  ).length;
+  const mockQueueEnabled =
+    activeDestination === "etsy_api" &&
+    mockMode &&
+    featureFlags.etsyMockQueueEnabled;
   const matchedImageCount = products.filter((product) =>
     images.some((file) =>
       file.name.toLowerCase().startsWith(product.listing.sku.toLowerCase()),
@@ -459,8 +511,18 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
         }
       }
       if (active) {
-        setMapping(readPreference(MAPPING_KEY, EMPTY_MAPPING));
+        setMapping({
+          ...EMPTY_MAPPING,
+          ...readPreference(MAPPING_KEY, EMPTY_MAPPING),
+        });
         setPresets(readPreference(PRESETS_KEY, []));
+        const storedDestination = readPreference(
+          DESTINATION_KEY,
+          "etsy_fast_copy",
+        );
+        if (isDestinationId(storedDestination)) {
+          setActiveDestination(storedDestination);
+        }
         setHydrated(true);
       }
     }
@@ -502,6 +564,12 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     );
   }
 
+  function selectDestination(destinationId: DestinationId) {
+    setActiveDestination(destinationId);
+    setStatusFilter("all");
+    writePreference(DESTINATION_KEY, destinationId);
+  }
+
   function applyCsvMapping() {
     if (rawRows.length === 0 || headers.length === 0) {
       setErrorMessage("Import a CSV file before mapping its columns.");
@@ -530,7 +598,10 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
       const nextHeaders = nonEmptyRows[0].map((header) => header.trim());
       setHeaders(nextHeaders);
       setRawRows(nonEmptyRows.slice(1));
-      const storedMapping = readPreference(MAPPING_KEY, EMPTY_MAPPING);
+      const storedMapping = {
+        ...EMPTY_MAPPING,
+        ...readPreference(MAPPING_KEY, EMPTY_MAPPING),
+      };
       const suggested = autoMapColumns(nextHeaders);
       const mergedMapping = { ...suggested };
       for (const field of CSV_FIELDS) {
@@ -598,7 +669,7 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   }
 
   function downloadSample() {
-    downloadFile("batchery-sample.csv", SAMPLE_CSV, "text/csv;charset=utf-8");
+    downloadFile("nolce-sample.csv", SAMPLE_CSV, "text/csv;charset=utf-8");
   }
 
   function downloadFile(name: string, contents: string, type: string) {
@@ -607,7 +678,7 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     anchor.href = url;
     anchor.download = name;
     anchor.click();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function clearSession() {
@@ -646,7 +717,7 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     );
   }
 
-  function applyBulkEdit(action: "tags" | "price" | "shipping") {
+  function applyBulkEdit(action: "tags" | "price" | "shipping" | "category") {
     if (selectedIds.length === 0) {
       setToast("Select at least one listing to use bulk edit.");
       return;
@@ -676,24 +747,55 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
         if (action === "shipping" && shippingProfile.trim()) {
           listing.shippingProfile = shippingProfile.trim();
         }
+        if (action === "category" && bulkCategory.trim()) {
+          listing.category = bulkCategory.trim();
+        }
         return { ...product, listing };
       }),
     );
     setToast(`Bulk edits applied to ${selectedIds.length} selected listings.`);
   }
 
-  function setSelectedDrafts() {
+  function setSelectedTargetState() {
+    if (selectedIds.length === 0) {
+      setToast("Select at least one listing to update its state.");
+      return;
+    }
+    if (bulkTargetState === "active" && !bulkActiveConfirmed) {
+      setToast("Confirm the active-state warning before applying this change.");
+      return;
+    }
     setProducts((current) =>
       current.map((product) =>
         selectedIds.includes(product.id)
           ? {
               ...product,
-              listing: { ...product.listing, targetState: "draft" },
+              listing: { ...product.listing, targetState: bulkTargetState },
             }
           : product,
       ),
     );
     setActiveConfirmed(false);
+    setBulkActiveConfirmed(false);
+  }
+
+  function destinationHelper(product: StagedProduct): string {
+    if (activeDestination === "shopify_csv") {
+      return `Handle · ${createShopifyHandle(product.listing)}`;
+    }
+    if (activeDestination === "woocommerce_csv") {
+      const type = product.listing.parentSku?.trim()
+        ? `Variation of ${product.listing.parentSku.trim()}`
+        : product.listing.listingType.toLowerCase() === "variable"
+          ? "Variable product"
+          : "Simple product";
+      return `${type} · ${product.listing.category || "No category"}`;
+    }
+    const rules =
+      activeDestination === "etsy_api"
+        ? DESTINATION_RULES.etsy_api
+        : DESTINATION_RULES.etsy_fast_copy;
+    return `${product.listing.tags.length}/${rules.tagMaxCount} tags · ${product.listing.title.length}/${rules.titleMaxLength} title characters`;
   }
 
   function savePreset() {
@@ -746,15 +848,6 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     setToast(
       `Preset applied to ${targetIds.size} listing${targetIds.size === 1 ? "" : "s"}.`,
     );
-  }
-
-  async function copyValue(label: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setToast(`${label} copied.`);
-    } catch {
-      setErrorMessage("Clipboard access was blocked. Allow clipboard access and try again.");
-    }
   }
 
   function markFastCopyListed(id: string, checked: boolean) {
@@ -874,13 +967,17 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
   }
 
   function startQueue(failedOnly: boolean) {
+    if (!mockQueueEnabled) {
+      setToast("The mock queue is only available when its UI flag and ETSY_MOCK_MODE are both enabled.");
+      return;
+    }
     if (activeListings > 0 && !activeConfirmed) {
       setToast("Confirm active publishing before starting the queue.");
       return;
     }
     const targets = failedOnly
       ? failedProducts.filter(
-          (product) => validateListing(product.listing).status !== "error",
+          (product) => rowValidations[product.id]?.status !== "error",
         )
       : readyProducts.filter(
           (product) =>
@@ -921,7 +1018,7 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     { number: 1, title: "Import CSV" },
     { number: 2, title: "Map columns" },
     { number: 3, title: "Review & edit" },
-    { number: 4, title: "Publish queue" },
+    { number: 4, title: "Export or list" },
   ];
   const hasCsvRows = headers.length > 0 && rawRows.length > 0;
   const canVisitStep = (stepNumber: number) =>
@@ -931,12 +1028,16 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
     (stepNumber === 3 &&
       products.length > 0 &&
       (!hasCsvRows || activeStep >= 3)) ||
-    (stepNumber === 4 && readyProducts.length > 0);
-  const stepGuidance = [
+    stepNumber === 4;
+  const stepGuidance = activeStep === 4
+    ? DESTINATIONS[activeDestination].availability === "coming_soon"
+      ? "This destination is not available for direct publishing yet. Use Fast-Copy or export a CSV for another platform."
+      : `Prepare this batch for ${DESTINATIONS[activeDestination].label}. Exporters stay local and default to unpublished drafts.`
+    : [
     "Upload a CSV, or load the demo batch to try the workflow. Images are optional and stay on this device.",
     "Match your CSV headers to listing fields, then stage the rows for review.",
-    "Review each listing. Fix errors before continuing; warnings can still be queued.",
-    "Choose the mock automated queue or copy listings into Etsy one at a time. Draft is the safe default.",
+    "Review each listing using the selected destination's checks. Fix errors; review warnings before exporting.",
+    "",
   ][activeStep - 1];
 
   function continueFromImport() {
@@ -1016,6 +1117,30 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
           <span className="step-guidance-count">STEP {activeStep} OF 4</span>
           <p>{stepGuidance}</p>
         </div>
+        <section className="destination-switcher" aria-label="Choose listing destination">
+          <div className="destination-switcher-heading">
+            <span>PREPARE FOR</span>
+            <strong>{DESTINATIONS[activeDestination].ruleSummary}</strong>
+          </div>
+          <div className="destination-switcher-options">
+            {DESTINATION_ORDER.map((destinationId) => {
+              const destination = DESTINATIONS[destinationId];
+              return (
+                <button
+                  className={`destination-option destination-option-${destination.accent} ${activeDestination === destinationId ? "destination-option-selected" : ""}`}
+                  key={destinationId}
+                  type="button"
+                  aria-pressed={activeDestination === destinationId}
+                  disabled={queueRunning}
+                  onClick={() => selectDestination(destinationId)}
+                >
+                  <span>{destination.label}</span>
+                  <small>{destination.badge}</small>
+                </button>
+              );
+            })}
+          </div>
+        </section>
 
         {activeStep === 1 && <section className="panel import-panel panel-focused">
           <div className="panel-heading">
@@ -1084,17 +1209,18 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
           <div className="panel-heading review-heading">
             <div className="panel-title-wrap">
               <span className="panel-index">03</span>
-              <div><h2>Review your listings</h2><p>Catch issues, make quick edits, and keep everything in draft by default.</p></div>
+              <div><h2>Review for {DESTINATIONS[activeDestination].label}</h2><p>Catch destination-specific issues, make quick edits, and keep everything in draft by default.</p></div>
             </div>
             <div className="review-summary">
               <span className="summary-ready"><CheckCircle2 size={14} /> {readyProducts.length} eligible</span>
-              <span className="summary-error"><AlertCircle size={14} /> {products.filter((product) => validateListing(product.listing).status === "error").length} errors</span>
+              <span className="summary-warning"><CircleHelp size={14} /> {warningCount} warnings</span>
+              <span className="summary-error"><AlertCircle size={14} /> {errorCount} errors</span>
             </div>
           </div>
 
           <div className="review-toolbar">
             <div className="search-field"><Search size={15} /><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search title or SKU" aria-label="Search title or SKU" /></div>
-            <div className="filter-control"><Filter size={14} /><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as StatusFilter)} aria-label="Filter by status"><option value="all">All listings</option><option value="ready">Ready</option><option value="errors">Errors only</option></select><ChevronDown size={13} /></div>
+            <div className="filter-control"><Filter size={14} /><select value={statusFilter} onChange={(event) => setStatusFilter(event.target.value as StatusFilter)} aria-label="Filter by status"><option value="all">All listings</option><option value="ready">Ready</option><option value="warnings">Warnings</option><option value="errors">Errors only</option></select><ChevronDown size={13} /></div>
             <span className="toolbar-spacer" />
             <span className="autosave"><span />{!hydrated ? "Restoring local session" : storageReady ? "Auto-saved locally" : "Local saving unavailable"}</span>
           </div>
@@ -1102,14 +1228,37 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
           {selectedIds.length > 0 && (
             <div className="bulk-toolbar">
               <div className="bulk-selection"><span className="selected-count">{selectedIds.length}</span><strong>selected</strong></div>
-              <button className="bulk-draft" onClick={setSelectedDrafts}>Set Draft</button>
+              <div className="bulk-group bulk-state">
+                <select
+                  value={bulkTargetState}
+                  onChange={(event) => {
+                    const targetState = event.target.value as "draft" | "active";
+                    setBulkTargetState(targetState);
+                    setBulkActiveConfirmed(false);
+                  }}
+                  aria-label="Bulk listing state"
+                >
+                  <option value="draft">Draft</option>
+                  <option value="active">Active</option>
+                </select>
+                <button className="bulk-apply" onClick={setSelectedTargetState} disabled={bulkTargetState === "active" && !bulkActiveConfirmed}>Set state</button>
+              </div>
               <div className="bulk-group"><select value={bulkTagMode} onChange={(event) => setBulkTagMode(event.target.value as "append" | "replace")} aria-label="Tag operation"><option value="append">Append tags</option><option value="replace">Replace tags</option></select><input value={bulkTags} onChange={(event) => setBulkTags(event.target.value)} placeholder="tags, comma-separated" aria-label="Bulk tags" /></div>
               <button className="bulk-apply" onClick={() => applyBulkEdit("tags")}>Apply tags</button>
               <div className="bulk-group bulk-price"><input type="number" step="0.01" value={priceAdjustment} onChange={(event) => setPriceAdjustment(event.target.value)} placeholder="0.00" aria-label="Price adjustment" /><select value={priceMode} onChange={(event) => setPriceMode(event.target.value as "flat" | "percent")} aria-label="Price adjustment type"><option value="flat">+ flat</option><option value="percent">+ %</option></select></div>
               <button className="bulk-apply" onClick={() => applyBulkEdit("price")}>Adjust price</button>
               <div className="bulk-group bulk-shipping"><input value={shippingProfile} onChange={(event) => setShippingProfile(event.target.value)} placeholder="Shipping profile" aria-label="Bulk shipping profile" /></div>
               <button className="bulk-apply" onClick={() => applyBulkEdit("shipping")}>Set shipping</button>
+              <div className="bulk-group bulk-shipping"><input value={bulkCategory} onChange={(event) => setBulkCategory(event.target.value)} placeholder="Category" aria-label="Bulk category" /></div>
+              <button className="bulk-apply" onClick={() => applyBulkEdit("category")}>Set category</button>
               <button className="bulk-close" aria-label="Clear selection" onClick={() => setSelectedIds([])}><X size={15} /></button>
+              {bulkTargetState === "active" && (
+                <div className="bulk-active-warning">
+                  <ShieldAlert size={14} />
+                  <span>Active products may be published on import. Confirm before changing the selected rows.</span>
+                  <label><input type="checkbox" checked={bulkActiveConfirmed} onChange={(event) => setBulkActiveConfirmed(event.target.checked)} /> I reviewed this change</label>
+                </div>
+              )}
             </div>
           )}
 
@@ -1117,23 +1266,24 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
             <table className="listing-table">
               <thead><tr>
                 <th className="check-col"><input type="checkbox" checked={visibleProducts.length > 0 && visibleProducts.every((product) => selectedIds.includes(product.id))} onChange={selectVisible} aria-label="Select all visible listings" /></th>
-                <th>Listing</th><th>Price</th><th>Qty</th><th>Tags</th><th>State</th><th>Validation</th>
+                <th>Listing</th><th>Price</th><th>Qty</th><th>Tags</th><th>State</th><th>Validation</th><th>Destination check</th>
               </tr></thead>
               <tbody>
                 {visibleProducts.map((product) => {
-                  const validation = validateListing(product.listing);
+                  const validation = rowValidations[product.id];
                   return <tr key={product.id}>
                     <td className="check-col"><input type="checkbox" checked={selectedIds.includes(product.id)} onChange={() => toggleSelected(product.id)} aria-label={`Select ${product.listing.sku}`} /></td>
-                    <td className="listing-cell"><div className="listing-thumb">{product.listing.title.slice(0, 1).toUpperCase() || "?"}</div><div className="listing-cell-copy"><input className="inline-title" value={product.listing.title} onChange={(event) => updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, title: event.target.value } }))} aria-label={`${product.listing.sku} title`} /><span>{product.listing.sku}{images.some((file) => file.name.toLowerCase().startsWith(product.listing.sku.toLowerCase())) && <span className="image-match"><FileImage size={11} /> image</span>}</span>{(validation.errors.length > 0 || validation.warnings.length > 0) && <small className={validation.status === "error" ? "row-hint hint-error" : "row-hint"}>{validation.errors[0] ?? validation.warnings[0]}</small>}</div></td>
+                    <td className="listing-cell"><div className="listing-thumb">{product.listing.title.slice(0, 1).toUpperCase() || "?"}</div><div className="listing-cell-copy"><input className="inline-title" value={product.listing.title} onChange={(event) => updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, title: event.target.value } }))} aria-label={`${product.listing.sku} title`} /><span>{product.listing.sku}{matchedImagesById[product.id]?.length > 0 && <span className="image-match"><FileImage size={11} /> image</span>}</span>{validation.issues.length > 0 && <small className={validation.status === "error" ? "row-hint hint-error" : "row-hint"}>{validation.errors[0]?.message ?? validation.warnings[0]?.message}</small>}</div></td>
                     <td><div className="table-input-wrap"><span>$</span><input type="number" min="0" step="0.01" value={Number.isFinite(product.listing.price) ? product.listing.price : ""} onChange={(event) => updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, price: event.target.value === "" ? Number.NaN : Number(event.target.value) } }))} aria-label={`${product.listing.sku} price`} /></div></td>
                     <td><input className="quantity-input" type="number" min="0" step="1" value={Number.isFinite(product.listing.quantity) ? product.listing.quantity : ""} onChange={(event) => updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, quantity: event.target.value === "" ? Number.NaN : Number(event.target.value) } }))} aria-label={`${product.listing.sku} quantity`} /></td>
                     <td><input className="tags-input" value={product.listing.tags.join(", ")} onChange={(event) => updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, tags: splitList(event.target.value) } }))} aria-label={`${product.listing.sku} tags`} /></td>
                     <td><span className="state-select-wrap"><select value={product.listing.targetState} onChange={(event) => { const targetState = event.target.value as "draft" | "active"; updateProduct(product.id, (current) => ({ ...current, listing: { ...current.listing, targetState } })); if (targetState === "active") setActiveConfirmed(false); }} aria-label={`${product.listing.sku} state`}><option value="draft">Draft</option><option value="active">Active</option></select><ChevronDown size={12} /></span></td>
-                    <td><StatusBadge product={product} />{product.uploadResult && <small className={`upload-row-result ${product.uploadResult.success ? "result-success" : "result-failure"}`}>{product.uploadResult.success ? "Uploaded" : "Failed"}</small>}</td>
+                    <td><span className={`status-badge status-${validation.status}`}>{validation.status === "ready" ? <CheckCircle2 size={13} /> : validation.status === "warning" ? <CircleHelp size={13} /> : <AlertCircle size={13} />}{validation.status === "ready" ? "Ready" : validation.status === "warning" ? "Warning" : "Error"}</span>{product.uploadResult && <small className={`upload-row-result ${product.uploadResult.success ? "result-success" : "result-failure"}`}>{product.uploadResult.success ? "Uploaded" : "Failed"}</small>}</td>
+                    <td className="destination-helper-cell">{destinationHelper(product)}</td>
                   </tr>;
                 })}
                 {visibleProducts.length === 0 && (
-                  <tr><td colSpan={7}><div className="table-empty">{!hydrated ? <><LoaderCircle size={20} /><strong>Restoring your local session…</strong><span>Your listings stay on this device.</span></> : products.length === 0 ? <><FileSpreadsheet size={20} /><strong>Your staging table is waiting.</strong><span>Import a CSV or load demo data to get started.</span></> : <><Search size={19} /><strong>No listings match this view.</strong><span>Try a different search or status filter.</span></>}</div></td></tr>
+                  <tr><td colSpan={8}><div className="table-empty">{!hydrated ? <><LoaderCircle size={20} /><strong>Restoring your local session…</strong><span>Your listings stay on this device.</span></> : products.length === 0 ? <><FileSpreadsheet size={20} /><strong>Your staging table is waiting.</strong><span>Import a CSV or load demo data to get started.</span></> : <><Search size={19} /><strong>No listings match this view.</strong><span>Try a different search or status filter.</span></>}</div></td></tr>
                 )}
               </tbody>
             </table>
@@ -1154,8 +1304,8 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
           </div>
           <div className="step-actions">
             <button className="button button-quiet button-small" type="button" onClick={() => setActiveStep(hasCsvRows ? 2 : 1)}><ArrowLeft size={14} /> Back</button>
-            <span>{readyProducts.length > 0 ? `${readyProducts.length} listing${readyProducts.length === 1 ? "" : "s"} eligible to continue.` : "Fix the validation errors above before continuing."}</span>
-            <button className="button button-primary button-small" type="button" onClick={() => setActiveStep(4)} disabled={readyProducts.length === 0}>Continue to publishing <ArrowRight size={14} /></button>
+            <span>{readyProducts.length > 0 ? `${readyProducts.length} row${readyProducts.length === 1 ? "" : "s"} eligible for ${DESTINATIONS[activeDestination].label}.` : "Review the destination steps or fix validation errors above."}</span>
+            <button className="button button-primary button-small" type="button" onClick={() => setActiveStep(4)}>Continue to destination <ArrowRight size={14} /></button>
           </div>
         </section>}
 
@@ -1163,29 +1313,38 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
           <div className="panel-heading">
             <div className="panel-title-wrap">
               <span className="panel-index">04</span>
-              <div><h2>Choose how to list</h2><p>Automate a mock queue or use fast-copy with no API and no account.</p></div>
+              <div><h2>{DESTINATIONS[activeDestination].label}</h2><p>{DESTINATIONS[activeDestination].description}</p></div>
             </div>
             {products.length > 0 && <span className="queue-eligible"><CheckCircle2 size={14} /> {readyProducts.length} of {products.length} eligible</span>}
           </div>
-          <div className="queue-tabs" role="tablist" aria-label="Publishing options">
-            <button className={queueTab === "automated" ? "queue-tab tab-active" : "queue-tab"} onClick={() => setQueueTab("automated")} role="tab" aria-selected={queueTab === "automated"} disabled={queueRunning}><Upload size={15} /> Automated queue <span>Mock ready</span></button>
-            <button className={queueTab === "fast-copy" ? "queue-tab tab-active" : "queue-tab"} onClick={() => setQueueTab("fast-copy")} role="tab" aria-selected={queueTab === "fast-copy"} disabled={queueRunning}><Clipboard size={15} /> Free fast-copy assist <span>No API needed</span></button>
-          </div>
+          <DestinationActionPanel
+            destinationId={activeDestination}
+            products={products}
+            validations={rowValidations}
+            matchedImagesById={matchedImagesById}
+            onMarkListed={markFastCopyListed}
+            onSelectDestination={selectDestination}
+          />
 
-          {queueTab === "automated" ? (
-            <div className="queue-content">
-              <div className="queue-warning"><ShieldAlert size={18} /><div><strong>Create as Draft is the safe default.</strong><span>Active listings may publish publicly. Review every field and confirm below before any active listing is sent.</span></div></div>
-              {activeListings > 0 && <div className="active-confirm"><label><input type="checkbox" checked={activeConfirmed} onChange={(event) => setActiveConfirmed(event.target.checked)} /> I reviewed the {activeListings} active listing{activeListings === 1 ? "" : "s"} and understand they may publish live.</label></div>}
+          {mockQueueEnabled && (
+            <section className="mock-queue-panel" aria-label="Development mock queue">
+              <div className="mock-queue-divider">
+                <span>DEV / MOCK MODE ONLY</span>
+                <p>This queue simulates uploads. It never creates Etsy listings.</p>
+              </div>
+              <div className="queue-content">
+                <div className="queue-warning"><ShieldAlert size={18} /><div><strong>Create as Draft is the safe default.</strong><span>Active listings may publish publicly after a real integration is available. Review every field before testing the mock queue.</span></div></div>
+              {activeListings > 0 && <div className="active-confirm"><label><input type="checkbox" checked={activeConfirmed} onChange={(event) => setActiveConfirmed(event.target.checked)} /> I reviewed the {activeListings} active listing{activeListings === 1 ? "" : "s"} and understand they may publish live if published through a marketplace.</label></div>}
               <div className="queue-controls">
                 <label className="delay-field"><span>Delay between requests</span><input type="number" min="0" max="60000" step="250" value={requestDelay} onChange={(event) => setRequestDelay(Math.max(0, Number(event.target.value)))} /><small>ms</small></label>
                 <div className="queue-actions">
-                  {!queueRunning ? <button className="button button-primary" onClick={() => startQueue(false)} disabled={readyProducts.length === 0}><Play size={15} /> Start queue</button> : <>
+                  {!queueRunning ? <button className="button button-primary" onClick={() => startQueue(false)} disabled={readyProducts.length === 0}><Play size={15} /> Start mock queue</button> : <>
                     <button className="button button-outline" onClick={togglePause}>{queuePaused ? <Play size={14} /> : <Pause size={14} />}{queuePaused ? "Resume" : "Pause"}</button>
                     <button className="button button-quiet" onClick={cancelQueue}><X size={14} /> Cancel</button>
                   </>}
                   <button className="button button-secondary" onClick={() => startQueue(true)} disabled={queueRunning || failedProducts.length === 0}><RotateCcw size={14} /> Retry failed only{failedProducts.length > 0 ? ` (${failedProducts.length})` : ""}</button>
                   <button className="button button-quiet" onClick={exportResults} disabled={!products.some((product) => product.uploadResult)}><Download size={14} /> Export results</button>
-                </div>
+                  </div>
               </div>
               {(queueRunning || queueProgress.total > 0) && <div className="queue-progress-wrap"><div className="queue-progress-label"><span>{queueRunning ? queuePaused ? "Queue paused" : "Queue running" : "Last queue run"}</span><span>{queueProgress.completed} / {queueProgress.total}</span></div><div className="queue-progress"><span style={{ width: `${queueProgress.total ? (queueProgress.completed / queueProgress.total) * 100 : 0}%` }} /></div></div>}
               <div className="queue-result-list">
@@ -1193,35 +1352,14 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
               </div>
               <p className="queue-footnote"><CircleHelp size={13} /> Mock mode simulates 400–900ms latency and occasional retryable failures. A SKU containing “FAIL” always fails to help you test recovery.</p>
             </div>
-          ) : (
-            <div className="fast-copy-content">
-              {readyProducts.length === 0 ? <div className="fast-copy-empty"><Clipboard size={22} /><strong>Your copy queue is empty.</strong><span>Import or load products and fix any validation errors to continue.</span></div> : (
-                <>
-                  <div className="fast-copy-topline"><span>LISTING {safeCopyIndex + 1} <i>/</i> {readyProducts.length}</span><span className="fast-copy-state"><span className={copyProduct?.fastCopyListed ? "state-dot listed-dot" : "state-dot"} />{copyProduct?.fastCopyListed ? "Marked listed" : "Ready to copy"}</span></div>
-                  {copyProduct && <article className="copy-card">
-                    <div className="copy-card-heading"><div className="copy-card-thumb">{copyProduct.listing.title.slice(0, 1).toUpperCase()}</div><div><span>{copyProduct.listing.sku}</span><h3>{copyProduct.listing.title}</h3></div><StatusBadge product={copyProduct} /></div>
-                    <div className="copy-field-list">
-                      {[
-                        ["Title", copyProduct.listing.title],
-                        ["Description", copyProduct.listing.description],
-                        ["Tags", copyProduct.listing.tags.join(", ")],
-                        ["Price", formatPrice(copyProduct.listing.price)],
-                        ["SKU", copyProduct.listing.sku],
-                      ].map(([label, value]) => <div className="copy-field" key={label}><div><span>{label}</span><p>{value || "—"}</p></div><button className="copy-button" onClick={() => void copyValue(label, value)} aria-label={`Copy ${label}`}><Copy size={14} /><span>Copy</span></button></div>)}
-                    </div>
-                    <div className="copy-card-footer"><label className="listed-checkbox"><input type="checkbox" checked={copyProduct.fastCopyListed} onChange={(event) => markFastCopyListed(copyProduct.id, event.target.checked)} /><span className="custom-checkbox"><Check size={12} /></span> Mark listed</label><div className="copy-nav"><button className="button button-quiet button-small" onClick={() => setActiveCopyIndex(Math.max(0, safeCopyIndex - 1))} disabled={safeCopyIndex === 0}><ArrowLeft size={14} /> Previous</button><button className="button button-secondary button-small" onClick={() => setActiveCopyIndex(Math.min(readyProducts.length - 1, safeCopyIndex + 1))} disabled={safeCopyIndex >= readyProducts.length - 1}>Next listing <ArrowRight size={14} /></button></div></div>
-                  </article>}
-                  <div className="fast-copy-note"><ShieldAlert size={15} /><span>Copying is local to your device. Images remain in this browser and are never uploaded by Fast-Copy Assist.</span></div>
-                </>
-              )}
-            </div>
+            </section>
           )}
           <div className="step-actions step-actions-back">
             <button className="button button-quiet button-small" type="button" onClick={() => setActiveStep(3)} disabled={queueRunning}><ArrowLeft size={14} /> Back to review</button>
           </div>
         </section>}
 
-        <footer className="workspace-footer"><span><span className="local-dot" /> Local-first workspace</span><span>Listings and images are stored in this browser only.</span><a href="/api/etsy/auth/start" className="text-button">Etsy connection <ArrowRight size={13} /></a></footer>
+        <footer className="workspace-footer"><span><span className="local-dot" /> Local-first workspace</span><span>Staged rows and local images are saved in this browser.</span></footer>
       </div>
       {toast && <div className="toast-message" role="status"><CheckCircle2 size={16} />{toast}<button onClick={() => setToast("")} aria-label="Dismiss"><X size={14} /></button></div>}
       {queueRunning && <div className="queue-live-indicator"><LoaderCircle size={14} /> {queuePaused ? "Queue paused" : "Queue running"}</div>}

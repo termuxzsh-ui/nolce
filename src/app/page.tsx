@@ -7,20 +7,20 @@ const workflow = [
   {
     number: "01",
     icon: FileSpreadsheet,
-    title: "Upload your CSV",
-    detail: "Bring your product catalog in one familiar spreadsheet.",
+    title: "Bring your catalog",
+    detail: "Start with your product CSV and optional local images.",
   },
   {
     number: "02",
     icon: Check,
     title: "Map & validate",
-    detail: "Match columns, fix issues, and review every listing before it goes live.",
+    detail: "Match columns, fix issues, and preview the destination-specific checks.",
   },
   {
     number: "03",
     icon: Clipboard,
-    title: "Batch upload or fast-copy",
-    detail: "Use a guided queue or copy listing details one field at a time.",
+    title: "Export or fast-copy",
+    detail: "Download a Shopify or WooCommerce CSV, or copy Etsy listings by hand.",
   },
 ];
 
@@ -38,13 +38,13 @@ export default function Home() {
           <div className="eyebrow"><span className="eyebrow-dot" /> MADE FOR YOUR NEXT MARKET DAY</div>
           <h1>More making.<br /><span>Less listing.</span></h1>
           <p className="hero-lede">
-            Get your Etsy catalog ready in batches. Bring a spreadsheet, catch
-            mistakes before they go live, and spend less time repeating yourself.
+            Prepare a product catalog once, catch destination-specific issues,
+            then export Shopify or WooCommerce CSVs or fast-copy listings into Etsy.
           </p>
           <Link className="button button-primary hero-cta" href="/uploader">
             Open your workspace <ArrowRight size={17} />
           </Link>
-          <div className="hero-footnote"><ShieldCheck size={15} /> Your product data stays in your browser.</div>
+          <div className="hero-footnote"><ShieldCheck size={15} /> Your staged catalog stays in your browser.</div>
         </div>
         <div className="hero-visual" aria-label="Nolce neon product-listing logo">
           <div className="logo-orbit logo-orbit-one" />

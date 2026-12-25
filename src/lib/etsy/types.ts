@@ -3,6 +3,8 @@ import { ETSY_LISTING_CONFIG } from "./config";
 
 export const ListingInputSchema = z.object({
   sku: z.string().trim().min(1, "Add a SKU."),
+  handle: z.string().optional(),
+  parentSku: z.string().optional(),
   title: z
     .string()
     .trim()
@@ -69,6 +71,7 @@ export type StoredBatch = {
 
 export const CSV_FIELDS: readonly CsvField[] = [
   "sku",
+  "handle",
   "title",
   "description",
   "price",
@@ -79,11 +82,13 @@ export const CSV_FIELDS: readonly CsvField[] = [
   "shippingProfile",
   "imageUrls",
   "listingType",
+  "parentSku",
   "targetState",
 ];
 
 export const CSV_FIELD_LABELS: Record<CsvField, string> = {
   sku: "SKU",
+  handle: "Handle",
   title: "Title",
   description: "Description",
   price: "Price",
@@ -94,6 +99,7 @@ export const CSV_FIELD_LABELS: Record<CsvField, string> = {
   shippingProfile: "Shipping profile",
   imageUrls: "Image URLs",
   listingType: "Listing type",
+  parentSku: "Parent SKU",
   targetState: "Target state",
 };
 
