@@ -100,6 +100,8 @@ export function exportWooCommerceCsv(
       ? "variation"
       : listingType === "variable"
         ? "variable"
+        : listingType === "variation" || listingType === "variant"
+          ? "variation"
         : "simple";
     output.push([
       type,

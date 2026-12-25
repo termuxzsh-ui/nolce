@@ -199,9 +199,9 @@ function validateDestinationFields(
   ) {
     addIssue(
       issues,
-      "warning",
+      "error",
       "parentSku",
-      "Variation rows should include a parent SKU.",
+      "Add the parent SKU before exporting a WooCommerce variation.",
     );
   }
 

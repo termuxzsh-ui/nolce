@@ -1192,7 +1192,17 @@ export default function UploaderClient({ mockMode }: { mockMode: boolean }) {
               <div className="mapping-grid">
                 {CSV_FIELDS.map((field) => (
                   <label className="mapping-item" key={field}>
-                    <span>{CSV_FIELD_LABELS[field]}{field === "sku" || field === "title" ? <i>required</i> : null}</span>
+                    <span>
+                      {CSV_FIELD_LABELS[field]}
+                      {["title", "description", "price", "quantity"].includes(field) ||
+                      (field === "sku" &&
+                        (activeDestination === "etsy_fast_copy" ||
+                          activeDestination === "etsy_api")) ? (
+                        <i>required</i>
+                      ) : field === "sku" && activeDestination === "woocommerce_csv" ? (
+                        <i>recommended</i>
+                      ) : null}
+                    </span>
                     <span className="select-wrap"><select value={mapping[field]} onChange={(event) => saveMapping({ ...mapping, [field]: event.target.value })}>
                       <option value="">Skip column</option>
                       {headers.map((header) => <option value={header} key={`${field}-${header}`}>{header}</option>)}
